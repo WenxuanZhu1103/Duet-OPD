@@ -1,0 +1,27 @@
+{
+  "batch_size": null,
+  "system_prompt": null,
+  "engine": {
+    "dtype": null,
+    "max_model_len": null,
+    "gpu_memory_utilization": null,
+    "seed": null
+  },
+  "sampling": {
+    "n": null,
+    "temperature": null,
+    "top_p": null,
+    "top_k": null,
+    "min_p": null,
+    "presence_penalty": null,
+    "frequency_penalty": null,
+    "repetition_penalty": null,
+    "max_tokens": null,
+    "seed": null
+  },
+  "answer_forcing": {
+    "enabled": null,
+    "temperature": null,
+    "max_tokens": null
+  }
+}

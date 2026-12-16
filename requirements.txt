@@ -1,0 +1,7 @@
+torch==2.9.1
+torchvision==0.24.1
+transformers @ git+https://github.com/huggingface/transformers.git@b61da251692e5a107117618ca71d0b1ccd2e059c
+accelerate==1.12.0
+safetensors==0.7.0
+Pillow>=10
+pyarrow>=14
