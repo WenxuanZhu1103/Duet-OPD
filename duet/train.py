@@ -1,4 +1,3 @@
-import argparse
 import json
 import math
 import random
@@ -7,69 +6,11 @@ import time
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
-from . import data, loss, rollout
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--setting", choices=("single", "dual"), required=True)
-    parser.add_argument("--family", choices=data.FAMILIES, required=True)
-    parser.add_argument("--student")
-    parser.add_argument("--image-teacher")
-    parser.add_argument("--text-teacher", default=data.TEXT_TEACHER)
-    parser.add_argument("--data", default="data/mmfr_train")
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--rho", type=float, default=0.2)
-    parser.add_argument("--visual-weight", type=float, default=0.5)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--micro-batch", type=int, default=2)
-    parser.add_argument("--responses", type=int, default=4)
-    parser.add_argument("--max-tokens", type=int, default=4096)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--steps", type=int, default=300)
-    parser.add_argument("--lr", type=float, default=3e-6)
-    parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument("--weight-decay", type=float, default=0.0)
-    parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--chunk-size", type=int, default=768)
-    parser.add_argument("--vllm-python")
-    parser.add_argument("--vllm-memory", type=float, default=0.35)
-    parser.add_argument("--offload-optimizer", action=argparse.BooleanOptionalAction)
-    parser.add_argument("--save-every", type=int, default=10)
-    parser.add_argument("--resume", action="store_true")
-    args = parser.parse_args(argv)
-    if args.setting == "single" and args.image_teacher:
-        parser.error("--image-teacher requires --setting dual")
-    if not 0 < args.rho < 1 or not 0 < args.visual_weight < 1:
-        parser.error("rho and visual-weight must be in (0, 1)")
-    if (
-        min(
-            args.batch_size,
-            args.micro_batch,
-            args.responses,
-            args.max_tokens,
-            args.steps,
-            args.chunk_size,
-            args.temperature,
-            args.lr,
-            args.grad_clip,
-        )
-        <= 0
-    ):
-        parser.error(
-            "Batch sizes, lengths, temperature, learning rate and gradient clip must be positive"
-        )
-    if args.warmup < 0 or args.save_every < 0 or not 0 < args.vllm_memory <= 1:
-        parser.error("Invalid warmup, save interval or vLLM memory fraction")
-    student, teacher = data.FAMILIES[args.family]
-    args.student = args.student or student
-    args.image_teacher = args.student if args.setting == "single" else args.image_teacher or teacher
-    if args.offload_optimizer is None:
-        args.offload_optimizer = args.family == "qwen25"
-    return args
+from . import data, rollout
+from .config import parse_args
+from .distill import train_batch
+from .models import check_vocab, load_models
 
 
 def batch_indices(n, args, step):
@@ -84,124 +25,6 @@ def learning_rate(args, step):
         return args.lr * (step + 1) / args.warmup
     phase = (step - args.warmup) / max(1, args.steps - args.warmup)
     return args.lr * (0.1 + 0.45 * (1 + math.cos(math.pi * phase)))
-
-
-def vision_model(path, family, dtype):
-    from transformers import AutoModelForImageTextToText
-
-    model = AutoModelForImageTextToText.from_pretrained(
-        path, dtype=dtype, attn_implementation="sdpa"
-    )
-    if family != "internvl":
-        patch = model.model.visual.patch_embed
-
-        def project(x):
-            w = patch.proj.weight
-            return F.linear(x.view(-1, w[0].numel()).to(w.dtype), w.flatten(1), patch.proj.bias)
-
-        patch.forward = project
-    return model.eval()
-
-
-def frozen_head(model, size, device):
-    head = model.lm_head
-    if head.out_features < size or head.bias is not None:
-        raise ValueError("Incompatible teacher output vocabulary")
-    weight = head.weight[:size].detach().to(device, copy=True)
-    return lambda x: F.linear(x, weight)
-
-
-def check_vocab(student, language):
-    vocab = language.get_vocab()
-    upper = max(vocab.values())
-    for token, index in student.get_vocab().items():
-        if vocab.get(token) != index and (token in vocab or index <= upper):
-            raise ValueError(f"Incompatible token ID {index}")
-
-
-def teacher_forcing(examples, responses, key, pad, device):
-    if len(examples) != len(responses):
-        raise ValueError("Mismatched response count")
-    sequences = [torch.cat([e[key], r]) for e, r in zip(examples, responses)]
-    batch = rollout.pad_batch(examples, sequences, pad, device, images=key == "ids")
-    selected = torch.zeros_like(batch["input_ids"], dtype=torch.bool)
-    for i, (e, r) in enumerate(zip(examples, responses)):
-        start = len(e[key]) - 1
-        selected[i, start : start + len(r)] = True
-    return batch, selected
-
-
-def forward(model, group, key, pad, device, grad=False):
-    batch, selected = teacher_forcing(*group, key, pad, device)
-    model.train(grad)
-    with (
-        torch.set_grad_enabled(grad),
-        torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"),
-    ):
-        output = model.model(**batch, use_cache=False)
-        hidden = output.last_hidden_state[selected]
-    model.eval()
-    return hidden
-
-
-def train_batch(
-    args, student, image, language, image_head, text_head, examples, responses, pad, device
-):
-    groups = []
-    for start in range(0, len(examples), args.micro_batch):
-        batch = examples[start : start + args.micro_batch]
-        repeated = [e for e in batch for _ in range(args.responses)]
-        offset = start * args.responses
-        groups.append((repeated, responses[offset : offset + len(repeated)]))
-
-    image.to(device)
-    visuals = [forward(image, g, "ids", pad, device) for g in groups]
-    if args.setting == "single":
-        contrasts = [forward(image, g, "no_image", pad, device) for g in groups]
-    image.cpu()
-    torch.cuda.empty_cache()
-
-    language.to(device)
-    texts = [forward(language, g, "language", pad, device) for g in groups]
-    language.cpu()
-    torch.cuda.empty_cache()
-
-    total, n_visual = 0.0, 0
-    for i, group in enumerate(groups):
-        hidden = forward(student, group, "ids", pad, device, grad=True)
-        contrast = (
-            forward(student, group, "no_image", pad, device)
-            if args.setting == "dual"
-            else contrasts[i]
-        )
-        lengths = list(map(len, group[1]))
-        value, count = loss.backward(
-            student.lm_head,
-            hidden,
-            image_head,
-            visuals[i],
-            text_head,
-            texts[i],
-            contrast,
-            lengths,
-            args.setting,
-            args.rho,
-            args.visual_weight,
-            args.chunk_size,
-            len(lengths) / len(responses),
-        )
-        visuals[i] = texts[i] = None
-        if args.setting == "single":
-            contrasts[i] = None
-        del hidden, contrast
-        total += value
-        n_visual += count
-    tokens = sum(map(len, responses))
-    return {
-        "loss": total,
-        "visual_fraction": n_visual / tokens,
-        "mean_length": tokens / len(responses),
-    }
 
 
 def move_moments(optimizer, device):
@@ -236,7 +59,7 @@ def export(student, base, directory):
 
 
 def train(args, items, sample):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     device = "cuda"
     out = Path(args.out)
@@ -244,19 +67,7 @@ def train(args, items, sample):
     tokenizer = processor.tokenizer
     text_tokenizer = AutoTokenizer.from_pretrained(args.text_teacher)
     check_vocab(tokenizer, text_tokenizer)
-    student = vision_model(args.student, args.family, torch.float32).to(device)
-    student.gradient_checkpointing_enable()
-    image = vision_model(args.image_teacher, args.family, torch.bfloat16).requires_grad_(False)
-    language = (
-        AutoModelForCausalLM.from_pretrained(
-            args.text_teacher, dtype=torch.bfloat16, attn_implementation="sdpa"
-        )
-        .eval()
-        .requires_grad_(False)
-    )
-    size = student.lm_head.out_features
-    image_head = frozen_head(image, size, device)
-    text_head = frozen_head(language, size, device)
+    student, image, language, image_head, text_head = load_models(args, device)
     optimizer = torch.optim.AdamW(
         student.parameters(),
         lr=args.lr,

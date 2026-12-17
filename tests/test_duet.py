@@ -1,11 +1,13 @@
 import copy
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import torch
 from torch import nn
 
-from duet import data, loss, train
+from duet import data, distill, loss, models, train
 
 
 class TinyBackbone(nn.Module):
@@ -41,6 +43,16 @@ class DuetTests(unittest.TestCase):
                 self.assertEqual(args.student, student)
                 indices = [i for s in range(args.steps) for i in train.batch_indices(8000, args, s)]
                 self.assertEqual(len(set(indices)), 4800)
+
+    def test_train_config(self):
+        cli = ["--family", "qwen3", "--setting", "dual", "--out", "runs/test"]
+        args = train.parse_args(cli)
+        self.assertEqual((args.rho, args.visual_weight, args.steps), (0.2, 0.5, 300))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "train.json"
+            path.write_text('{"rho": 0.1, "steps": 4}')
+            args = train.parse_args(cli + ["--config", str(path), "--steps", "7"])
+            self.assertEqual((args.rho, args.visual_weight, args.steps), (0.1, 0.5, 7))
 
     def test_routing_is_per_response(self):
         values = torch.tensor([9.0, 4.0, 3.0, 8.0, 5.0, 0.0, 0.2, 0.1, 0.0, 0.05])
@@ -110,7 +122,7 @@ class DuetTests(unittest.TestCase):
         ]
         responses = [torch.tensor([8, 9]), torch.tensor([10])]
         for key in ("ids", "no_image"):
-            batch, mask = train.teacher_forcing(
+            batch, mask = distill.teacher_forcing(
                 [dict(p, grid=None, pixel_values=torch.zeros(1, 5)) for p in prompts],
                 responses,
                 key,
@@ -145,13 +157,13 @@ class DuetTests(unittest.TestCase):
                 visual_weight=0.5,
                 chunk_size=4,
             )
-            metrics = train.train_batch(
+            metrics = distill.train_batch(
                 options,
                 student,
                 image,
                 language,
-                train.frozen_head(image, 16, "cpu"),
-                train.frozen_head(language, 16, "cpu"),
+                models.frozen_head(image, 16, "cpu"),
+                models.frozen_head(language, 16, "cpu"),
                 examples,
                 responses,
                 0,

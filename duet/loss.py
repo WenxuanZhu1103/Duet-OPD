@@ -40,6 +40,12 @@ def route(scores, lengths, rho, visual_weight):
     return visual / len(lengths), reasoning / len(lengths)
 
 
+def duet_loss(student, image_teacher, text_teacher, visual, reasoning):
+    image_kl = reverse_kl(student, image_teacher)
+    text_kl = reverse_kl(student, text_teacher)
+    return (visual * image_kl + reasoning * text_kl).sum()
+
+
 def logits(head, hidden):
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=hidden.is_cuda):
         return head(hidden).float()
@@ -85,10 +91,7 @@ def backward(
             target_image = logits(image_head, image[sl])
             target_text = logits(text_head, text[sl])
         pred = logits(student_head, hidden[sl])
-        loss = (
-            visual[sl] * reverse_kl(pred, target_image)
-            + reasoning[sl] * reverse_kl(pred, target_text)
-        ).sum()
+        loss = duet_loss(pred, target_image, target_text, visual[sl], reasoning[sl])
         (loss * scale).backward()
         total += loss.detach() * scale
         del target_image, target_text, pred, loss

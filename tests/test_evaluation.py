@@ -44,6 +44,12 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(texts[0][0], r"\boxed{B}")
         self.assertEqual(score([item], [{"id": "a", "texts": texts[0]}])["accuracy"], 50.0)
 
+    def test_caption_skips_answer_forcing(self):
+        texts = [["A cat in a box."]]
+        engine = SimpleNamespace(chat=self.fail)
+        force_answers(engine, [[]], [{"kind": "chair"}], texts, object())
+        self.assertEqual(texts, [["A cat in a box."]])
+
     def test_wemath_metadata(self):
         row = {
             "ID": "question",

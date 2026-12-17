@@ -1,0 +1,18 @@
+{
+  "rho": 0.2,
+  "visual_weight": 0.5,
+  "batch_size": 16,
+  "micro_batch": 2,
+  "responses": 4,
+  "max_tokens": 4096,
+  "temperature": 1.0,
+  "steps": 300,
+  "lr": 3e-06,
+  "warmup": 10,
+  "weight_decay": 0.0,
+  "grad_clip": 1.0,
+  "seed": 0,
+  "chunk_size": 768,
+  "vllm_memory": 0.35,
+  "save_every": 10
+}
